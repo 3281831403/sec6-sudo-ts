@@ -16,9 +16,9 @@ MODES = ("tty", "ppid")
 def _policy_fields(policy):
     if not isinstance(policy, Mapping):
         raise ValueError("timestamp policy must be a mapping")
-    timeout = int(policy.get("timeout", 0))
-    if timeout <= 0:
-        raise ValueError("timestamp policy needs a positive timeout")
+    timeout = policy.get("timeout")
+    if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout <= 0:
+        raise ValueError("timestamp policy needs a positive integer timeout")
     return timeout, int(policy.get("now", 0)), bool(policy.get("refresh", False))
 
 
@@ -38,23 +38,23 @@ def find_ticket(records, request, policy):
     user = request.get("user")
     if not isinstance(user, str) or not user:
         raise ValueError("timestamp request needs a user")
-    mode = (policy or {}).get("mode", "ppid")
+    mode = (policy or {}).get("mode", "tty")
     if mode not in MODES:
         raise ValueError("unsupported timestamp mode")
     for ticket in records or []:
         if not isinstance(ticket, Mapping):
             raise ValueError("timestamp record must be a mapping")
-        if str(ticket.get("user", "")).lower() != user.lower():
+        if ticket.get("user") != user:
             continue
         if ticket.get("type") != mode:
             continue
         if mode == "tty":
-            if not request.get("tty"):
+            tty = request.get("tty")
+            if not tty or ticket.get("tty") != tty:
                 continue
         else:
-            if request.get("ppid") is None:
-                continue
-            if int(ticket.get("ppid", -1)) != int(request["ppid"]):
+            ppid = request.get("ppid")
+            if ppid is None or ticket.get("ppid") != ppid:
                 continue
         return dict(ticket)
     return None
@@ -65,9 +65,11 @@ def check_ticket(records, request, policy):
     timeout, now, _ = _policy_fields(policy)
     ticket = find_ticket(records, request, policy)
     if ticket is None:
-        return {"ok": True, "reason": ""}
+        return {"ok": False, "reason": "no-ticket"}
     last_used = int(ticket.get("last_used", 0))
-    if now - last_used > timeout:
+    if now < last_used:
+        return {"ok": False, "reason": "clock"}
+    if now - last_used >= timeout:
         return {"ok": False, "reason": "expired"}
     return {"ok": True, "reason": ""}
 
@@ -75,10 +77,14 @@ def check_ticket(records, request, policy):
 def refresh_ticket(records, request, policy):
     """Return a new ticket list with expired entries dropped and one refreshed."""
     timeout, now, refresh = _policy_fields(policy)
+    matched_key = None
     ticket = find_ticket(records, request, policy)
-    matched = None
-    if ticket is not None and check_ticket(records, request, policy)["ok"]:
-        matched = _key(ticket)
+    if (
+        refresh
+        and ticket is not None
+        and check_ticket(records, request, policy)["ok"]
+    ):
+        matched_key = _key(ticket)
     fresh = []
     for item in records or []:
         if not isinstance(item, Mapping):
@@ -86,9 +92,10 @@ def refresh_ticket(records, request, policy):
         last_used = int(item.get("last_used", 0))
         if now < last_used:
             continue
-        entry = item
-        if matched is not None and _key(entry) == matched:
-            entry["created"] = now
+        if now - last_used >= timeout:
+            continue
+        entry = dict(item)
+        if matched_key is not None and _key(item) == matched_key:
             entry["last_used"] = now
         fresh.append(entry)
     return fresh
