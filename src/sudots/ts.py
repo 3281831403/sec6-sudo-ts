@@ -38,18 +38,18 @@ def find_ticket(records, request, policy):
     user = request.get("user")
     if not isinstance(user, str) or not user:
         raise ValueError("timestamp request needs a user")
-    mode = (policy or {}).get("mode", "ppid")
+    mode = (policy or {}).get("mode", "tty")
     if mode not in MODES:
         raise ValueError("unsupported timestamp mode")
     for ticket in records or []:
         if not isinstance(ticket, Mapping):
             raise ValueError("timestamp record must be a mapping")
-        if str(ticket.get("user", "")).lower() != user.lower():
+        if ticket.get("user") != user:
             continue
         if ticket.get("type") != mode:
             continue
         if mode == "tty":
-            if not request.get("tty"):
+            if not request.get("tty") or ticket.get("tty") != request.get("tty"):
                 continue
         else:
             if request.get("ppid") is None:
@@ -65,9 +65,11 @@ def check_ticket(records, request, policy):
     timeout, now, _ = _policy_fields(policy)
     ticket = find_ticket(records, request, policy)
     if ticket is None:
-        return {"ok": True, "reason": ""}
+        return {"ok": False, "reason": "no-ticket"}
     last_used = int(ticket.get("last_used", 0))
-    if now - last_used > timeout:
+    if now < last_used:
+        return {"ok": False, "reason": "clock"}
+    if now - last_used >= timeout:
         return {"ok": False, "reason": "expired"}
     return {"ok": True, "reason": ""}
 
@@ -86,9 +88,10 @@ def refresh_ticket(records, request, policy):
         last_used = int(item.get("last_used", 0))
         if now < last_used:
             continue
-        entry = item
-        if matched is not None and _key(entry) == matched:
-            entry["created"] = now
+        if now - last_used >= timeout:
+            continue
+        entry = dict(item)
+        if matched is not None and _key(entry) == matched and refresh:
             entry["last_used"] = now
         fresh.append(entry)
     return fresh
